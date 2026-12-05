@@ -25,7 +25,7 @@ let cover = bundle.read("art/cover.png")?;
 
 ```toml
 [dependencies]
-pfac = "0.8.9"
+pfac = "0.8.10"
 ```
 
 ## The three functions

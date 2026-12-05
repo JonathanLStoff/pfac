@@ -1,6 +1,6 @@
 [package]
 name = "pfac"
-version = "0.8.9"
+version = "0.8.10"
 edition = "2024"
 authors = ["Jonathan Stoff <JonathanLStoff@gmail.com>"]
 
@@ -28,7 +28,7 @@ categories = ["filesystem", "compression"]
 # downstream build a C toolchain. The trade is that a zip made elsewhere with
 # one of those methods will not read — it fails with a clear "unsupported
 # compression" rather than silently.
-zip = { version = "8", default-features = false, features = ["aes-crypto", "deflate"] }
+zip = { version = "9", default-features = false, features = ["aes-crypto", "deflate"] }
 
 # Recursing the input directory, so subfolders come along at any depth.
 walkdir = "2.5.0"

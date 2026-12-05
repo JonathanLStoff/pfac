@@ -8,6 +8,13 @@ underneath it, so **Done** always holds exactly what is unreleased.
 
 **Done**
 
+## Release 0.8.10
+
+- **zip 9.** The zip dependency moves from 8.6 to 9, which clears eight RustSec
+  advisories in 8.x. The public API is unchanged. Entry names that are not valid
+  UTF-8 are left out of `names()` and `names_under()`; `entries()` and `extract()`
+  report them as an error instead of reading them.
+
 ## Release 0.8.9
 
 - **`BundleWriter` is `Send` again.** 0.8.8 kept this process's turn to append

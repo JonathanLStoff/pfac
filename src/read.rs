@@ -104,7 +104,7 @@ impl Bundle {
     /// Subfolder entries read as `textures/wood/diffuse.png`; directories carry
     /// a trailing `/`.
     pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.archive.file_names()
+        self.archive.file_names_raw().filter_map(|raw| std::str::from_utf8(raw).ok())
     }
 
     /// Every entry name directly under `prefix`, and everything below it.
@@ -117,8 +117,7 @@ impl Bundle {
     /// # Ok::<(), pfac::Error>(())
     /// ```
     pub fn names_under<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = &'a str> {
-        self.archive
-            .file_names()
+        self.names()
             .filter(move |name| name.starts_with(prefix) && *name != prefix)
     }
 
@@ -157,7 +156,7 @@ impl Bundle {
             .map_err(|error| Error::zip(&self.path, name, error))?;
 
         Ok(EntryInfo {
-            name: entry.name().to_string(),
+            name: entry.name().map_err(|error| Error::zip(&self.path, name, error))?.into_owned(),
             size: entry.size(),
             compressed_size: entry.compressed_size(),
             stored: entry.compression() == CompressionMethod::Stored,
@@ -168,7 +167,7 @@ impl Bundle {
 
     /// Everything the index knows, for every entry.
     pub fn entries(&mut self) -> Result<Vec<EntryInfo>> {
-        let names: Vec<String> = self.archive.file_names().map(str::to_string).collect();
+        let names: Vec<String> = self.archive.file_names().map(|name| name.map(|name| name.into_owned()).map_err(|error| Error::zip(&self.path, "", error))).collect::<Result<_>>()?;
 
         names.iter().map(|name| self.info(name)).collect()
     }
@@ -396,7 +395,7 @@ impl Bundle {
     pub fn extract(&mut self, into: &Path) -> Result<()> {
         std::fs::create_dir_all(into).map_err(|error| Error::io(into, error))?;
 
-        let names: Vec<String> = self.archive.file_names().map(str::to_string).collect();
+        let names: Vec<String> = self.archive.file_names().map(|name| name.map(|name| name.into_owned()).map_err(|error| Error::zip(&self.path, "", error))).collect::<Result<_>>()?;
 
         for name in names {
             // Checked before it is joined onto anything: the name is a claim

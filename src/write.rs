@@ -76,7 +76,7 @@ impl BundleOptions {
     /// password, so the options cannot outlive the `BundleOptions` they came
     /// from. `SimpleFileOptions` is `FileOptions<'static, ()>`, which is exactly
     /// what a borrowed password cannot satisfy.
-    fn file_options(&self) -> FileOptions<'_, ()> {
+    fn file_options(&self) -> FileOptions<'_, 'static, ()> {
         let method = if self.compress {
             CompressionMethod::Deflated
         } else {
@@ -472,7 +472,7 @@ impl BundleWriter {
             if archive.is_empty() {
                 start = length.saturating_sub(22 + archive.comment().len() as u64);
             }
-            (start, archive.file_names().map(|name| name.trim_end_matches('/').to_string()).collect::<HashSet<_>>())
+            (start, archive.file_names().map(|name| name.map(|name| name.trim_end_matches('/').to_string())).collect::<std::result::Result<HashSet<_>, _>>().map_err(|error| Error::zip(bundle, "", error))?)
         };
 
         // The journal first, on disk, before a byte of the bundle changes.
@@ -646,7 +646,7 @@ impl BundleWriter {
                 let archive = ZipArchive::new(BufReader::new(file))
                     .map_err(|error| Error::zip(source, "", error))?;
                 // A directory is stored as `name/`.
-                archive.file_names().any(|stored| stored.trim_end_matches('/') == name)
+                archive.file_names().any(|stored| stored.is_ok_and(|stored| stored.trim_end_matches('/') == name))
             }
             None => false,
         };
@@ -674,12 +674,13 @@ impl BundleWriter {
                     .map_err(|error| Error::zip(source, "", error))?;
 
                 // A directory is `name/`; an entry written here has no slash.
-                let stored = entry.name().trim_end_matches('/');
+                let full = entry.name().map_err(|error| Error::zip(source, "", error))?.into_owned();
+                let stored = full.trim_end_matches('/');
                 if self.written.contains(stored) || self.removed.contains(stored) {
                     continue;
                 }
 
-                let name = entry.name().to_string();
+                let name = full.clone();
                 self.zip
                     .raw_copy_file(entry)
                     .map_err(|error| Error::zip(&self.output, &name, error))?;
