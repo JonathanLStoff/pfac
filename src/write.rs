@@ -663,6 +663,7 @@ impl BundleWriter {
     /// [`Error::Zip`] if the archive cannot be finished, [`Error::Io`] if it
     /// cannot be flushed or moved.
     pub fn finish(mut self) -> Result<()> {
+        let _turn = self.source.is_some().then(Turn::take);
         if let Some(source) = &self.source {
             let file = File::open(source).map_err(|error| Error::io(source, error))?;
             let mut archive = ZipArchive::new(BufReader::new(file))

@@ -8,6 +8,14 @@ underneath it, so **Done** always holds exactly what is unreleased.
 
 **Done**
 
+## Release 0.8.11
+
+- **An update can no longer drop an append.** `BundleWriter::finish` on an
+  update now takes the same turn appends hold, for its copy of the old bundle
+  and the rename. Before, an append that landed between the two was lost (a
+  freshly imported file missing from the saved bundle), and two updates could
+  lose each other's entries the same way.
+
 ## Release 0.8.10
 
 - **zip 9.** The zip dependency moves from 8.6 to 9, which clears eight RustSec
