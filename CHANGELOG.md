@@ -8,6 +8,29 @@ underneath it, so **Done** always holds exactly what is unreleased.
 
 **Done**
 
+## Release 0.9.0
+
+- **An entry larger than 2 GiB is split into parts, so entries of 4 GiB and more can be written.**
+  A zip entry written here cannot pass 4 GiB, so writing one failed with "Large file option has not
+  been set". `EntryWriter::finish` and `create_bundle` now store it as `name.part0001of000N` ...
+  entries of at most 2 GiB each (`BundleWriter::set_part_size` lowers that). `Bundle` reads them
+  back as one entry under `name`: `stream` (seekable across parts), `read`, `verify`, `info`,
+  `names`, `entries`, `contains` and `extract`. `update`, `remove` and `append` treat the parts as
+  one entry, and a missing part is an error, not a short file. A name that ends like a part is
+  refused. `locate` still answers for one entry only. A reader older than this release does not
+  find `name` in such a bundle.
+- **`Bundle::verify` no longer loads the entry into memory**, and so no longer refuses one over
+  `max_read` (1 GB). It reads the entry through in small pieces and checks the checksum at the end.
+- **Opening a bundle can no longer undo or break an append.** A reader that opened the journal
+  just before the append finished could take its lock just after, and cut the new entry off again.
+  One that opened it just as it was made deleted it, and the append failed with "journal: file not
+  found". A finished append now blanks its journal before letting go, and only the next append
+  clears a short journal away.
+- **An abandoned append no longer breaks the bundle.** An append dropped without `finish` left its
+  journal behind. An update then replaced the bundle, and the next open played the old bundle's
+  journal back over the new one, which overwrote entries. An abandoned append is now undone at
+  once, and an update clears a journal left by a crash before it reads the bundle.
+
 ## Release 0.8.11
 
 - **An update can no longer drop an append.** `BundleWriter::finish` on an

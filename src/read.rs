@@ -104,7 +104,34 @@ impl Bundle {
     /// Subfolder entries read as `textures/wood/diffuse.png`; directories carry
     /// a trailing `/`.
     pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.archive.file_names_raw().filter_map(|raw| std::str::from_utf8(raw).ok())
+        self.archive.file_names_raw().filter_map(|raw| std::str::from_utf8(raw).ok()).filter_map(|name| match names::part_of(name) {
+            Some((whole, 1, _)) => Some(whole),
+            Some(_) => None,
+            None => Some(name),
+        })
+    }
+
+    /// The entries that hold `name`: itself, or every part of it when it was split, in order.
+    fn parts(&self, name: &str) -> Result<Vec<String>> {
+        if self.archive.index_for_name(name).is_some() {
+            return Ok(vec![name.to_string()]);
+        }
+        let first = self.archive.file_names_raw().filter_map(|raw| std::str::from_utf8(raw).ok()).find_map(|stored| match names::part_of(stored) {
+            Some((whole, 1, count)) if whole == name => Some(count),
+            _ => None,
+        });
+        let Some(count) = first else {
+            return Ok(vec![name.to_string()]);
+        };
+        (1..=count)
+            .map(|number| {
+                let part = names::part_name(name, number, count);
+                match self.archive.index_for_name(&part) {
+                    Some(_) => Ok(part),
+                    None => Err(Error::zip(&self.path, name, zip::result::ZipError::InvalidArchive("a part of this split entry is missing".into()))),
+                }
+            })
+            .collect()
     }
 
     /// Every entry name directly under `prefix`, and everything below it.
@@ -123,7 +150,7 @@ impl Bundle {
 
     /// Whether an entry exists.
     pub fn contains(&self, name: &str) -> bool {
-        self.archive.index_for_name(name).is_some()
+        self.archive.index_for_name(name).is_some() || self.names().any(|whole| whole == name)
     }
 
     /// The index of an entry, or [`Error::NoSuchEntry`].
@@ -145,6 +172,22 @@ impl Bundle {
     /// encrypted, and being able to ask "could this be streamed?" before trying
     /// is the point.
     pub fn info(&mut self, name: &str) -> Result<EntryInfo> {
+        let parts = self.parts(name)?;
+        if parts.len() == 1 {
+            return self.info_one(&parts[0]);
+        }
+        let mut whole = EntryInfo { name: name.to_string(), size: 0, compressed_size: 0, stored: true, encrypted: false, is_dir: false };
+        for part in &parts {
+            let info = self.info_one(part)?;
+            whole.size += info.size;
+            whole.compressed_size += info.compressed_size;
+            whole.stored &= info.stored;
+            whole.encrypted |= info.encrypted;
+        }
+        Ok(whole)
+    }
+
+    fn info_one(&mut self, name: &str) -> Result<EntryInfo> {
         let index = self.index_of(name)?;
 
         // `by_name` builds a decoder and so refuses an encrypted entry outright;
@@ -167,9 +210,22 @@ impl Bundle {
 
     /// Everything the index knows, for every entry.
     pub fn entries(&mut self) -> Result<Vec<EntryInfo>> {
-        let names: Vec<String> = self.archive.file_names().map(|name| name.map(|name| name.into_owned()).map_err(|error| Error::zip(&self.path, "", error))).collect::<Result<_>>()?;
+        let names = self.whole_names()?;
 
         names.iter().map(|name| self.info(name)).collect()
+    }
+
+    fn whole_names(&self) -> Result<Vec<String>> {
+        let mut names = Vec::with_capacity(self.archive.len());
+        for name in self.archive.file_names() {
+            let name = name.map_err(|error| Error::zip(&self.path, "", error))?;
+            match names::part_of(&name) {
+                Some((whole, 1, _)) => names.push(whole.to_string()),
+                Some(_) => {}
+                None => names.push(name.into_owned()),
+            }
+        }
+        Ok(names)
     }
 
     /// The ceiling [`read`](Self::read) will not allocate past.
@@ -226,7 +282,7 @@ impl Bundle {
     ///   authenticate only at the end, so a stream would hand out bytes that
     ///   have not been verified
     pub fn stream(&mut self, name: &str) -> Result<EntryReader> {
-        let (start, len) = self.locate(name)?;
+        let runs = self.parts(name)?.iter().map(|part| self.locate(part)).collect::<Result<Vec<_>>>()?;
 
         // One handle for every stream. It is not the archive's own: that one
         // sits inside a `BufReader` whose cursor the zip layer moves.
@@ -240,7 +296,7 @@ impl Bundle {
             }
         };
 
-        Ok(EntryReader::new(file, start, len))
+        Ok(EntryReader::spanning(file, runs))
     }
 
     /// Where a stored entry's bytes are in the bundle file: the offset of its
@@ -321,6 +377,23 @@ impl Bundle {
     /// the ceiling.
     pub fn read(&mut self, name: &str) -> Result<Vec<u8>> {
         let limit = self.max_read;
+        let parts = self.parts(name)?;
+        if parts.len() == 1 {
+            return self.read_one(&parts[0], limit);
+        }
+        let size = self.info(name)?.size;
+        if size > limit {
+            return Err(Error::TooLarge { name: name.to_string(), size, limit });
+        }
+        let mut whole = Vec::new();
+        for part in &parts {
+            let left = limit.saturating_sub(whole.len() as u64);
+            whole.append(&mut self.read_one(part, left)?);
+        }
+        Ok(whole)
+    }
+
+    fn read_one(&mut self, name: &str, limit: u64) -> Result<Vec<u8>> {
         let path = self.path.clone();
 
         let mut entry = match self.password.clone() {
@@ -350,12 +423,12 @@ impl Bundle {
             });
         }
 
-        // Reserve what it claims, but read through a cap: a bundle that
-        // understates an entry's size would otherwise grow the buffer past the
-        // ceiling that was just checked.
-        let mut buffer = Vec::with_capacity(declared as usize);
+        // Reserve a bounded amount up front, then read through a cap: trusting the declared size for
+        // the reservation lets a tiny entry that overstates its size force a huge allocation, and a
+        // bundle that understates it would otherwise grow the buffer past the ceiling just checked.
+        let mut buffer = Vec::with_capacity(declared.min(1024 * 1024) as usize);
         let read = (&mut entry)
-            .take(limit + 1)
+            .take(limit.saturating_add(1))
             .read_to_end(&mut buffer)
             .map_err(|error| Error::io(&path, error))?;
 
@@ -375,11 +448,34 @@ impl Bundle {
     /// [`stream`](Self::stream) deliberately does not do this: the checksum
     /// covers the whole entry, so verifying costs a full read, which is what a
     /// caller reaching for a stream is avoiding. This is here for when the
-    /// guarantee is worth the read.
+    /// guarantee is worth the read. Nothing is kept in memory, so an entry of
+    /// any size can be verified, whatever [`max_read`](Self::max_read) is.
     pub fn verify(&mut self, name: &str) -> Result<()> {
-        // `read_to_end` through the zip layer checks the CRC as it goes and
-        // fails at the end if it does not match, so reading is verifying.
-        self.read(name).map(|_| ())
+        for part in self.parts(name)? {
+            self.copy_one(&part, &mut std::io::sink())?;
+        }
+        Ok(())
+    }
+
+    fn copy_one(&mut self, name: &str, into: &mut dyn std::io::Write) -> Result<()> {
+        let path = self.path.clone();
+        let mut entry = match self.password.clone() {
+            Some(password) => self.archive.by_name_decrypt(name, &password),
+            None => self.archive.by_name(name),
+        }
+        .map_err(|error| Error::zip(&path, name, error))?;
+
+        if entry.is_dir() {
+            return Err(Error::IsDirectory {
+                name: name.to_string(),
+            });
+        }
+
+        // Reading through the zip layer checks the CRC as it goes and fails at
+        // the end if it does not match, so reading is verifying.
+        std::io::copy(&mut entry, into)
+            .map(|_| ())
+            .map_err(|error| Error::io(&path, error))
     }
 
     /// Unpacks the whole bundle into a directory.
@@ -395,9 +491,7 @@ impl Bundle {
     pub fn extract(&mut self, into: &Path) -> Result<()> {
         std::fs::create_dir_all(into).map_err(|error| Error::io(into, error))?;
 
-        let names: Vec<String> = self.archive.file_names().map(|name| name.map(|name| name.into_owned()).map_err(|error| Error::zip(&self.path, "", error))).collect::<Result<_>>()?;
-
-        for name in names {
+        for name in self.whole_names()? {
             // Checked before it is joined onto anything: the name is a claim
             // made by whoever wrote the bundle.
             names::check(&name)?;
@@ -414,6 +508,15 @@ impl Bundle {
 
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent).map_err(|error| Error::io(parent, error))?;
+            }
+
+            let parts = self.parts(&name)?;
+            if parts.len() > 1 {
+                let mut file = File::create(&target).map_err(|error| Error::io(&target, error))?;
+                for part in &parts {
+                    self.copy_one(part, &mut file)?;
+                }
+                continue;
             }
 
             let bytes = self.read(&name)?;

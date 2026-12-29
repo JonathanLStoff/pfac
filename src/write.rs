@@ -88,7 +88,6 @@ impl BundleOptions {
             // uid/gid and the writing machine's umask describe that machine, not
             // the bundle. Normalised so a round trip does not carry them.
             .unix_permissions(0o644)
-            // Zip64 for anything over 4 GiB; `LargeFile` decides per entry.
             .large_file(false);
 
         let options = if self.compress {
@@ -249,19 +248,13 @@ pub fn create_bundle_with(
             continue;
         }
 
-        bundle
-            .zip
-            .start_file(&name, base)
-            .map_err(|error| Error::zip(output_file, &name, error))?;
+        if names::part_of(&name).is_some() {
+            return Err(Error::bad_name(name, "is named like a part of a split entry"));
+        }
 
         let source = File::open(entry.path()).map_err(|error| Error::io(entry.path(), error))?;
-        // Streamed, not slurped: this is what keeps a 4 GB asset off the
-        // heap on the way in.
-        io::copy(
-            &mut BufReader::with_capacity(64 * 1024, source),
-            &mut bundle.zip,
-        )
-        .map_err(|error| Error::io(entry.path(), error))?;
+        let length = source.metadata().map_err(|error| Error::io(entry.path(), error))?.len();
+        bundle.land(&name, &mut BufReader::with_capacity(64 * 1024, source), length, entry.path())?;
     }
 
     bundle.finish()
@@ -307,8 +300,10 @@ pub struct BundleWriter {
     removed: HashSet<String>,
     /// Appending: the journal, locked for as long as the append runs, so [`recover`] (a reader
     /// opening the bundle meanwhile) leaves it alone; and this process's one-append-at-a-time turn.
-    journal: Option<File>,
+    journal: Option<Journal>,
     _turn: Option<Turn>,
+    part_size: u64,
+    failed: bool,
 }
 
 /// One append at a time in this process: two would each write after the same last entry. A flag
@@ -397,7 +392,11 @@ fn journal_path(bundle: &Path) -> PathBuf {
 ///
 /// [`Error::Io`] if the journal or the bundle cannot be read or written.
 pub fn recover(bundle: impl AsRef<Path>) -> Result<bool> {
-    let bundle = bundle.as_ref();
+    undo(bundle.as_ref(), false)
+}
+
+/// `turn`: the caller holds this process's [`Turn`].
+fn undo(bundle: &Path, turn: bool) -> Result<bool> {
     let journal = journal_path(bundle);
     let mut record = match std::fs::OpenOptions::new().read(true).write(true).open(&journal) {
         Ok(record) => record,
@@ -406,18 +405,25 @@ pub fn recover(bundle: impl AsRef<Path>) -> Result<bool> {
         Err(_) => return Ok(false),
     };
     // Locked: an append is running now, not one cut short. Leave it be.
-    if record.try_lock().is_err() {
+    // With the turn, the only one who can hold it is a reader undoing the append before.
+    if turn {
+        record.lock().map_err(|error| Error::io(&journal, error))?;
+    } else if record.try_lock().is_err() {
         return Ok(false);
     }
     let mut saved = Vec::new();
     record.read_to_end(&mut saved).map_err(|error| Error::io(&journal, error))?;
     // Journal: the bundle's length, where its index started, then the index's bytes.
-    // Too short: the journal itself was cut off before the append began, so the bundle is as it was.
+    // Too short: the journal was cut off before the append began, is being written now, or was
+    // blanked by an append that finished. The bundle is whole; only the next append clears it away.
+    if saved.len() < 16 && !turn {
+        return Ok(false);
+    }
     if saved.len() >= 16 {
         let length = u64::from_le_bytes(saved[..8].try_into().expect("eight bytes"));
         let start = u64::from_le_bytes(saved[8..16].try_into().expect("eight bytes"));
         let tail = &saved[16..];
-        if start + tail.len() as u64 == length {
+        if start.checked_add(tail.len() as u64) == Some(length) {
             let io = |error| Error::io(bundle, error);
             let mut file = std::fs::OpenOptions::new().write(true).open(bundle).map_err(io)?;
             file.seek(SeekFrom::Start(start)).map_err(io)?;
@@ -426,10 +432,38 @@ pub fn recover(bundle: impl AsRef<Path>) -> Result<bool> {
             file.sync_all().map_err(io)?;
         }
     }
-    // Removed while still locked and open, so no one can take it for one to undo in between.
-    std::fs::remove_file(&journal).map_err(|error| Error::io(&journal, error))?;
+    let undone = saved.len() >= 16;
+    let removed = retire(&record, &journal);
     drop(record);
-    Ok(true)
+    removed.map(|()| undone)
+}
+
+/// A running append's journal. Dropped with its record still in it, the append was abandoned and
+/// is undone at once: left behind, the journal would be played back over whatever replaced the
+/// bundle since.
+struct Journal {
+    record: Option<File>,
+    bundle: PathBuf,
+}
+
+impl Drop for Journal {
+    fn drop(&mut self) {
+        if let Some(record) = self.record.take() {
+            // Unlocked first: `undo` opens it again.
+            drop(record);
+            let _ = undo(&self.bundle, true);
+        }
+    }
+}
+
+/// Blanks `record`, then removes it, while it is still locked: whoever opened it before it went
+/// and gets the lock after finds nothing to undo.
+fn retire(record: &File, journal: &Path) -> Result<()> {
+    record.set_len(0).map_err(|error| Error::io(journal, error))?;
+    match std::fs::remove_file(journal) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(Error::io(journal, error)),
+        _ => Ok(()),
+    }
 }
 
 impl BundleWriter {
@@ -455,7 +489,7 @@ impl BundleWriter {
     pub fn append(bundle: impl AsRef<Path>, options: &BundleOptions) -> Result<Self> {
         let bundle = bundle.as_ref();
         let turn = Turn::take();
-        recover(bundle)?;
+        undo(bundle, true)?;
         let io = |error| Error::io(bundle, error);
 
         let mut file = std::fs::OpenOptions::new().read(true).write(true).open(bundle).map_err(io)?;
@@ -472,7 +506,10 @@ impl BundleWriter {
             if archive.is_empty() {
                 start = length.saturating_sub(22 + archive.comment().len() as u64);
             }
-            (start, archive.file_names().map(|name| name.map(|name| name.trim_end_matches('/').to_string())).collect::<std::result::Result<HashSet<_>, _>>().map_err(|error| Error::zip(bundle, "", error))?)
+            let mut names = archive.file_names().map(|name| name.map(|name| name.trim_end_matches('/').to_string())).collect::<std::result::Result<HashSet<_>, _>>().map_err(|error| Error::zip(bundle, "", error))?;
+            let whole: Vec<String> = names.iter().filter_map(|name| names::part_of(name).map(|(base, _, _)| base.to_string())).collect();
+            names.extend(whole);
+            (start, names)
         };
 
         // The journal first, on disk, before a byte of the bundle changes.
@@ -500,8 +537,10 @@ impl BundleWriter {
             written: names,
             source: None,
             removed: HashSet::new(),
-            journal: Some(record),
+            journal: Some(Journal { record: Some(record), bundle: bundle.to_path_buf() }),
             _turn: Some(turn),
+            part_size: names::PART_SIZE,
+            failed: false,
         })
     }
 
@@ -576,7 +615,49 @@ impl BundleWriter {
             removed: HashSet::new(),
             journal: None,
             _turn: None,
+            part_size: names::PART_SIZE,
+            failed: false,
         })
+    }
+
+    /// Sets the size above which an entry is split into several part entries, each at most this
+    /// large. The default is 2 GiB; a zip entry cannot pass 4 GiB. [`Bundle`](crate::Bundle)
+    /// reads a split entry back as one.
+    pub fn set_part_size(&mut self, bytes: u64) {
+        self.part_size = bytes.clamp(1, names::PART_SIZE);
+    }
+
+    fn land(&mut self, name: &str, source: &mut dyn Read, length: u64, origin: &Path) -> Result<()> {
+        let landed = self.land_parts(name, source, length, origin);
+        self.failed |= landed.is_err();
+        landed
+    }
+
+    fn land_parts(&mut self, name: &str, source: &mut dyn Read, length: u64, origin: &Path) -> Result<()> {
+        if length <= self.part_size {
+            return self.land_one(name, source, u64::MAX, origin).map(|_| ());
+        }
+        let count = length.div_ceil(self.part_size);
+        if count > names::MAX_PARTS {
+            return Err(Error::bad_name(name, "is too large to split into parts"));
+        }
+        let mut left = length;
+        for number in 1..=count {
+            let take = left.min(self.part_size);
+            let copied = self.land_one(&names::part_name(name, number as u32, count as u32), source, take, origin)?;
+            if copied != take {
+                return Err(Error::io(origin, io::Error::new(io::ErrorKind::UnexpectedEof, "the source ended before its length")));
+            }
+            left -= take;
+        }
+        Ok(())
+    }
+
+    fn land_one(&mut self, name: &str, source: &mut dyn Read, limit: u64, origin: &Path) -> Result<u64> {
+        self.zip
+            .start_file(name, self.options.file_options())
+            .map_err(|error| Error::zip(&self.output, name, error))?;
+        io::copy(&mut source.take(limit), &mut self.zip).map_err(|error| Error::io(origin, error))
     }
 
     /// Opens a new entry called `name` to be written.
@@ -596,6 +677,10 @@ impl BundleWriter {
 
         if self.written.contains(&name) {
             return Err(Error::bad_name(name, "already written to this bundle"));
+        }
+
+        if names::part_of(&name).is_some() {
+            return Err(Error::bad_name(name, "is named like a part of a split entry"));
         }
 
         // Anonymous: no name on disk, gone when it closes, so a crash leaves
@@ -646,7 +731,7 @@ impl BundleWriter {
                 let archive = ZipArchive::new(BufReader::new(file))
                     .map_err(|error| Error::zip(source, "", error))?;
                 // A directory is stored as `name/`.
-                archive.file_names().any(|stored| stored.is_ok_and(|stored| stored.trim_end_matches('/') == name))
+                archive.file_names().any(|stored| stored.is_ok_and(|stored| stored.trim_end_matches('/') == name || names::logical(&stored) == name))
             }
             None => false,
         };
@@ -663,7 +748,14 @@ impl BundleWriter {
     /// [`Error::Zip`] if the archive cannot be finished, [`Error::Io`] if it
     /// cannot be flushed or moved.
     pub fn finish(mut self) -> Result<()> {
+        if self.failed {
+            return Err(Error::io(&self.output, io::Error::other("an entry failed while it was being written")));
+        }
         let _turn = self.source.is_some().then(Turn::take);
+        // An append a crash cut short: undone now, or its journal would outlive the bundle it is for.
+        if let Some(source) = &self.source {
+            undo(source, true)?;
+        }
         if let Some(source) = &self.source {
             let file = File::open(source).map_err(|error| Error::io(source, error))?;
             let mut archive = ZipArchive::new(BufReader::new(file))
@@ -677,7 +769,8 @@ impl BundleWriter {
                 // A directory is `name/`; an entry written here has no slash.
                 let full = entry.name().map_err(|error| Error::zip(source, "", error))?.into_owned();
                 let stored = full.trim_end_matches('/');
-                if self.written.contains(stored) || self.removed.contains(stored) {
+                let whole = names::logical(&full);
+                if [stored, whole].iter().any(|name| self.written.contains(*name) || self.removed.contains(*name)) {
                     continue;
                 }
 
@@ -709,9 +802,7 @@ impl BundleWriter {
                 // Removed while still locked and open: a reader opening the bundle in between
                 // must never find it unlocked and undo this append.
                 let journal = journal_path(&output_file);
-                let removed = std::fs::remove_file(&journal).map_err(|error| Error::io(&journal, error));
-                drop(self.journal.take());
-                removed
+                self.journal.take().and_then(|mut kept| kept.record.take()).map_or(Ok(()), |record| retire(&record, &journal))
             }
         }
     }
@@ -786,16 +877,7 @@ impl EntryWriter<'_> {
         self.spool.seek(SeekFrom::Start(0)).map_err(io)?;
 
         let bundle = self.bundle;
-        bundle
-            .zip
-            .start_file(&self.name, bundle.options.file_options())
-            .map_err(|error| Error::zip(&bundle.output, &self.name, error))?;
-
-        io::copy(
-            &mut BufReader::with_capacity(64 * 1024, &mut self.spool).take(length),
-            &mut bundle.zip,
-        )
-        .map_err(|error| Error::io(&bundle.output, error))?;
+        bundle.land(&self.name, &mut BufReader::with_capacity(64 * 1024, &mut self.spool), length, &output)?;
 
         bundle.written.insert(self.name);
 

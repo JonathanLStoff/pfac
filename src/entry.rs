@@ -58,8 +58,9 @@ use std::sync::Arc;
 pub struct EntryReader {
     /// The bundle, shared with every other stream out of it.
     file: Arc<File>,
-    /// Absolute offset of the entry's first data byte in the bundle.
-    start: u64,
+    /// Where the entry's bytes are in the bundle, in order: the absolute offset of each run and
+    /// its length. One run for an ordinary entry, one per part for a split one.
+    runs: Arc<[(u64, u64)]>,
     /// Length of the entry. Stored entries are not compressed, so this is both
     /// the compressed and the uncompressed size.
     len: u64,
@@ -68,11 +69,16 @@ pub struct EntryReader {
 }
 
 impl EntryReader {
+    #[cfg(test)]
     pub(crate) fn new(file: Arc<File>, start: u64, len: u64) -> Self {
+        Self::spanning(file, vec![(start, len)])
+    }
+
+    pub(crate) fn spanning(file: Arc<File>, runs: Vec<(u64, u64)>) -> Self {
         EntryReader {
             file,
-            start,
-            len,
+            len: runs.iter().map(|(_, len)| len).sum(),
+            runs: runs.into(),
             pos: 0,
         }
     }
@@ -99,22 +105,24 @@ impl EntryReader {
 
 impl Read for EntryReader {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let remaining = self.remaining();
-        if remaining == 0 {
-            return Ok(0);
+        let mut before = 0_u64;
+        for &(start, len) in self.runs.iter() {
+            if self.pos < before + len {
+                let within = self.pos - before;
+                // Never read past the run, however big the caller's buffer is: the
+                // bytes after it belong to the next entry, or to the central directory.
+                let wanted = buffer.len().min(usize::try_from(len - within).unwrap_or(usize::MAX));
+
+                // By offset, never through the handle's own cursor: the handle is
+                // shared with every other stream out of the bundle.
+                let read = read_at(&self.file, &mut buffer[..wanted], start + within)?;
+                self.pos += read as u64;
+                return Ok(read);
+            }
+            before += len;
         }
 
-        // Never read past the entry, however big the caller's buffer is: the
-        // bytes after it belong to the next entry, or to the central directory.
-        let wanted = buffer.len().min(remaining as usize);
-
-        // By offset, never through the handle's own cursor: the handle is
-        // shared with every other stream out of the bundle.
-        let read = read_at(&self.file, &mut buffer[..wanted], self.start + self.pos)?;
-
-        self.pos += read as u64;
-
-        Ok(read)
+        Ok(0)
     }
 }
 

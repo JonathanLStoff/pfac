@@ -151,6 +151,28 @@ pub fn check(name: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) const PART_SIZE: u64 = 0x8000_0000;
+pub(crate) const MAX_PARTS: u64 = 9999;
+
+pub(crate) fn part_name(base: &str, number: u32, count: u32) -> String {
+    format!("{base}.part{number:04}of{count:04}")
+}
+
+pub(crate) fn part_of(name: &str) -> Option<(&str, u32, u32)> {
+    let (base, tail) = name.rsplit_once(".part")?;
+    let (number, count) = tail.split_once("of")?;
+    let digits = |text: &str| text.len() == 4 && text.bytes().all(|byte| byte.is_ascii_digit());
+    if base.is_empty() || !digits(number) || !digits(count) {
+        return None;
+    }
+    let (number, count): (u32, u32) = (number.parse().ok()?, count.parse().ok()?);
+    (number >= 1 && number <= count && count >= 2).then_some((base, number, count))
+}
+
+pub(crate) fn logical(name: &str) -> &str {
+    part_of(name).map_or(name, |(base, _, _)| base)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
